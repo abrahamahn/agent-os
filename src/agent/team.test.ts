@@ -133,6 +133,31 @@ describe('team', () => {
     await expect(fs.access(path.join(current.root, 'workers'))).rejects.toThrow();
   });
 
+  it('removes the workspace when registration rejects the task, so a retry can reuse the id', async () => {
+    const current = await fixture();
+    await current.orchestrator.initialize('CYCLE_TEST');
+    const workspaceRoot = path.join(current.root, 'workers');
+    const input = {
+      id: 'retry-1',
+      title: 'Retry after a bad dependency',
+      ownerAgent: 'backend',
+      reviewerAgent: 'qa',
+      sourceRepository: current.source,
+      ownedPaths: ['src'],
+      acceptanceCriteria: ['works'],
+      workspaceRoot,
+      manifestPath: current.manifestPath,
+    };
+
+    await expect(
+      createTask(current.orchestrator, { ...input, dependencies: ['missing-task'] }),
+    ).rejects.toThrow(/missing-task/u);
+    await expect(fs.access(path.join(workspaceRoot, 'retry-1'))).rejects.toThrow();
+
+    const created = await createTask(current.orchestrator, input);
+    expect(created.task).toMatchObject({ id: 'retry-1', status: 'READY' });
+  });
+
   it('requires an initialized cycle', async () => {
     const current = await fixture();
     await expect(

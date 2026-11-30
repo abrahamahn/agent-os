@@ -5,6 +5,7 @@
 // role (roles/<id>.md), optional project notes, and a runner.
 
 import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -149,21 +150,30 @@ export async function createTask(
     branch,
     ...(input.workspaceRoot === undefined ? {} : { workspaceRoot: input.workspaceRoot }),
   });
-  const task = await orchestrator.registerTask({
-    id: input.id,
-    cycle: state.cycle,
-    title: input.title,
-    priority: input.priority ?? 1,
-    ownerAgent: input.ownerAgent,
-    reviewerAgent: input.reviewerAgent,
-    worktree: workspace.workspace,
-    gitControlDirectory: workspace.gitControlDirectory,
-    branch,
-    baseSha: workspace.baseSha,
-    dependencies: [...(input.dependencies ?? [])],
-    ownedPaths: [...input.ownedPaths],
-    acceptanceCriteria: [...input.acceptanceCriteria],
-  });
+  // Registration can still reject the contract (for example an unknown
+  // dependency). Remove the fresh workspace so a corrected retry with the same
+  // task id is not blocked by leftovers.
+  let task: TaskRecord;
+  try {
+    task = await orchestrator.registerTask({
+      id: input.id,
+      cycle: state.cycle,
+      title: input.title,
+      priority: input.priority ?? 1,
+      ownerAgent: input.ownerAgent,
+      reviewerAgent: input.reviewerAgent,
+      worktree: workspace.workspace,
+      gitControlDirectory: workspace.gitControlDirectory,
+      branch,
+      baseSha: workspace.baseSha,
+      dependencies: [...(input.dependencies ?? [])],
+      ownedPaths: [...input.ownedPaths],
+      acceptanceCriteria: [...input.acceptanceCriteria],
+    });
+  } catch (error) {
+    await fs.rm(path.dirname(workspace.workspace), { recursive: true, force: true });
+    throw error;
+  }
   await orchestrator.reconcile();
   return {
     task,
