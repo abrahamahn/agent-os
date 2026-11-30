@@ -33,7 +33,10 @@ export function dependencyBootstrapCommand(
   return [...command];
 }
 
-export const PRODUCT_EXECUTION_ENVIRONMENT_NAMES = loadValidationProfile().environmentNames;
+// Read lazily: commands that never validate must not fail on a missing profile.
+function productExecutionEnvironmentNames(): readonly string[] {
+  return loadValidationProfile().environmentNames;
+}
 
 const productEnvironmentDefaults: Readonly<Record<string, string>> = {
   PATH: '/usr/local/bin:/usr/bin:/bin',
@@ -58,7 +61,7 @@ const fixedProductEnvironmentNames = new Set([
 export function productExecutionEnvironment(
   hostEnvironment: NodeJS.ProcessEnv = process.env,
   gitControlDirectory?: string,
-  environmentNames: readonly string[] = PRODUCT_EXECUTION_ENVIRONMENT_NAMES,
+  environmentNames: readonly string[] = productExecutionEnvironmentNames(),
 ): ProductExecutionEnvironment {
   const environment: ProductExecutionEnvironment = {};
   for (const name of environmentNames) {
@@ -482,7 +485,7 @@ export function productExecutionIdentity(
   policy: HostValidationPolicy,
   dependencyPreparationKey: string,
   hostEnvironment: NodeJS.ProcessEnv = process.env,
-  environmentNames: readonly string[] = PRODUCT_EXECUTION_ENVIRONMENT_NAMES,
+  environmentNames: readonly string[] = productExecutionEnvironmentNames(),
   scratchPaths: readonly string[] = [],
 ): ProductExecutionIdentity {
   const environmentFingerprint = secretSafeEnvironmentFingerprint(

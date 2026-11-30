@@ -51,6 +51,8 @@ export interface ValidationCheckInput {
 export interface CycleExecutorOptions {
   orchestrator?: AgentOrchestrator;
   executable?: string;
+  claudeExecutable?: string;
+  capabilityManifestPath?: string;
   timeoutMs?: number;
   maxCommands?: number;
   runtimeDir?: string;
@@ -399,6 +401,12 @@ export async function runCycleExecutor(
     const mechanical = await runCommandExecutor({
       orchestrator,
       executable,
+      ...(options.claudeExecutable === undefined
+        ? {}
+        : { claudeExecutable: options.claudeExecutable }),
+      ...(options.capabilityManifestPath === undefined
+        ? {}
+        : { capabilityManifestPath: options.capabilityManifestPath }),
       timeoutMs,
       runtimeDir,
       maxCommands: 1,
