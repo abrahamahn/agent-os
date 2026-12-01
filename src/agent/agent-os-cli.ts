@@ -6,12 +6,18 @@ import process from 'node:process';
 import { runCycleExecutor } from './cycle-executor';
 import { AgentOrchestrator } from './orchestrator-o0';
 import { parseTaskContract } from './orchestrator-state';
+import { createTask, describeTeam, formatTeam } from './team';
 
 function usage(): never {
   process.stderr.write(`Usage:
   pnpm agent-os init --cycle <cycle> [--integrated-sha <sha>]
   pnpm agent-os register-agent --agent <id> --role <role> [--pid <pid>] [--session <id>] [--environment <file>]
   pnpm agent-os register-task --file <task.json>
+  pnpm agent-os team [--json]
+  pnpm agent-os new-task --id <id> --title <text> --owner <worker> --reviewer <worker>
+                         --source <repo> --owned <path> [--owned <path>...]
+                         --accept <criterion> [--accept <criterion>...]
+                         [--base <sha>] [--depends <task>...] [--priority <n>]
   pnpm agent-os ingest [--file <result.json>]
   pnpm agent-os reconcile
   pnpm agent-os next-command --agent <id>
@@ -28,6 +34,17 @@ function usage(): never {
 function optionValue(args: readonly string[], name: string): string | undefined {
   const index = args.indexOf(name);
   return index === -1 ? undefined : args[index + 1];
+}
+
+function optionValues(args: readonly string[], name: string): string[] {
+  const values: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] !== name) continue;
+    const value = args[index + 1];
+    if (value === undefined || value.startsWith('--')) throw new Error(`${name} needs a value`);
+    values.push(value);
+  }
+  return values;
 }
 
 function integerOption(
@@ -84,6 +101,47 @@ async function main(): Promise<void> {
       ...(environment === undefined ? {} : { environment }),
     });
     process.stdout.write(`${JSON.stringify(registered, null, 2)}\n`);
+    return;
+  }
+
+  if (command === 'team') {
+    const team = describeTeam();
+    process.stdout.write(
+      `${args.includes('--json') ? JSON.stringify(team, null, 2) : formatTeam(team)}\n`,
+    );
+    return;
+  }
+
+  if (command === 'new-task') {
+    const id = optionValue(args, '--id');
+    const title = optionValue(args, '--title');
+    const owner = optionValue(args, '--owner');
+    const reviewer = optionValue(args, '--reviewer');
+    const source = optionValue(args, '--source');
+    if ([id, title, owner, reviewer, source].includes(undefined)) usage();
+    const base = optionValue(args, '--base');
+    const priority = integerOption(args, '--priority');
+    const created = await createTask(orchestrator, {
+      id: id ?? '',
+      title: title ?? '',
+      ownerAgent: owner ?? '',
+      reviewerAgent: reviewer ?? '',
+      sourceRepository: source ?? '',
+      ownedPaths: optionValues(args, '--owned'),
+      acceptanceCriteria: optionValues(args, '--accept'),
+      dependencies: optionValues(args, '--depends'),
+      ...(base === undefined ? {} : { baseSha: base }),
+      ...(priority === undefined ? {} : { priority }),
+    });
+    process.stdout.write(
+      [
+        `Task ${created.task.id} registered: ${created.task.ownerAgent} builds, ${created.task.reviewerAgent} reviews.`,
+        `Worker copy: ${created.worktree} (branch ${created.branch})`,
+        'Run it:      pnpm agent-os execute-cycle --max-commands 4',
+        `Collect it:  ${created.collectCommand}`,
+        '',
+      ].join('\n'),
+    );
     return;
   }
 

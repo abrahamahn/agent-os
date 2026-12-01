@@ -222,13 +222,16 @@ function scopedEvidenceLookup(
   const genericStore = new ValidationEvidenceStore({
     runtimeDir: path.join(runtimeDir, 'validation-evidence'),
   });
-  const hostRunner = new HostValidationRunner({
-    runtimeDir: path.join(runtimeDir, 'host-validation'),
-    allowUnsafeTestRuntime: options.allowUnsafeTestRuntime === true,
-  });
+  // Constructed on first lookup: the runner reads the validation profile, and
+  // commands that never consult evidence must not depend on that file.
+  let hostRunner: HostValidationRunner | undefined;
   return async (id: string) => {
     const generic = await genericStore.job(id);
     if (generic !== undefined) return generic;
+    hostRunner ??= new HostValidationRunner({
+      runtimeDir: path.join(runtimeDir, 'host-validation'),
+      allowUnsafeTestRuntime: options.allowUnsafeTestRuntime === true,
+    });
     const host = (await hostRunner.state()).jobs.find((candidate) => candidate.id === id);
     if (host === undefined || (host.status !== 'PASS' && host.status !== 'REUSED'))
       return undefined;

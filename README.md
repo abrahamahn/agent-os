@@ -9,8 +9,8 @@ exact-SHA integration, host validation, resource leases, evidence, and bounded p
 The orchestrator is project-agnostic. A target repository supplies a thin adapter and declarative
 profiles; Agent OS supplies the execution and safety machinery.
 
-> Agent OS is currently pre-release (`0.1.0`). Its command runner is integrated with Codex, while
-> target repositories and validation commands may use any development stack.
+> Agent OS is currently pre-release (`0.1.0`). Workers run on Codex or Claude Code, chosen per
+> worker; target repositories and validation commands may use any development stack.
 
 The [roadmap](ROADMAP.md) describes the next major step: a zero-copy hierarchy with one
 orchestrator, two or three managers, three or four workers per manager, durable communication,
@@ -28,6 +28,8 @@ escalation, user approval gates, and concurrent team execution.
 - Validation evidence bound to the candidate SHA, command, dependencies, and environment.
 - Fail-closed process discovery and dry-run cleanup limited to explicit repository roots.
 - Target-defined roles, ownership, validation workflows, host services, and safety policy.
+- A shared role library (product manager, researcher, UI/UX designer, frontend, backend, AI agent,
+  platform, QA, security, integrator) that any project can staff from.
 
 ## TypeScript is first-class
 
@@ -70,8 +72,8 @@ worktree and points it at target-owned JSON profiles.
 - Node.js `24.13` or newer (`<27`).
 - pnpm `10.26.2` through Corepack.
 - Git.
-- Codex on `PATH` for automated cycle execution, or `AGENT_OS_CODEX_EXECUTABLE` set to a compatible
-  executable.
+- Codex on `PATH` (or `AGENT_OS_CODEX_EXECUTABLE`) for Codex workers, and Claude Code on `PATH` (or
+  `AGENT_OS_CLAUDE_EXECUTABLE`) for Claude Code workers.
 - Linux and Bubblewrap (`bwrap`) for the real read-only host-validation sandbox. Other control-plane
   and scheduling features can run without Bubblewrap.
 
@@ -184,6 +186,54 @@ Capability lists must be unique. Priorities are non-negative safe integers. Owne
 scopes use unique repository-relative POSIX paths; `.` represents the repository root, while
 absolute paths, traversal segments, backslashes, and empty path segments are rejected. Every phase
 is validated when the profile loads, including phases that are not currently active.
+
+## Teams and roles
+
+A team is the active phase of the target's capability profile. Each worker names a shared role from
+[`roles/`](roles/) and may add project notes; Agent OS puts both at the top of every build, review,
+and correction prompt that worker receives. The brief shapes the worker's priorities and review
+lens; it never widens the task's owned paths or result rules.
+
+```json
+"frontend": {
+  "role": "frontend-engineer",
+  "charter": "roles/frontend-notes.md",
+  "runner": "claude",
+  "model": "claude-sonnet-5-5",
+  "maxBudgetUsd": 3,
+  "capabilities": ["resource:medium"],
+  "lifecycleRoles": ["builder", "reviewer"]
+}
+```
+
+| Field          | Meaning                                                                                  |
+| -------------- | ---------------------------------------------------------------------------------------- |
+| `role`         | Shared role id from `roles/`. Its `#` heading becomes the default title.                 |
+| `charter`      | Project notes, relative to the profile file. Without `role`, they are the whole charter. |
+| `title`        | Overrides the displayed role name.                                                       |
+| `runner`       | `codex` (default) or `claude`.                                                           |
+| `model`        | Passed to the runner unchanged.                                                          |
+| `maxBudgetUsd` | Per-command spend cap. `claude` only.                                                    |
+| `webAccess`    | Grants web search and fetch. `claude` only; use it for research roles.                   |
+
+Workers missing from the profile keep running on Codex with no role brief.
+
+Claude Code workers run headless (`claude -p`) with schema-validated structured output and no
+session persistence. Builders use `acceptEdits` with the Bash sandbox required (`bubblewrap` and
+`socat` on Linux and WSL2) and no unsandboxed fallback; reviewers use `dontAsk` with read-only tools.
+Any action that would need a permission prompt is denied.
+
+```bash
+pnpm agent-os team                       # who is on the team, which runner each uses
+pnpm agent-os new-task --id catalog-1 --title "Import one work per song" \
+  --owner backend --reviewer qa --source /work/your-project \
+  --owned src/catalog --accept "a song listed once per writer imports as one work"
+pnpm agent-os execute-cycle --max-commands 4
+```
+
+`new-task` checks that the builder and reviewer are distinct team members, provisions an isolated
+worker copy from the source repository at its current `HEAD` (or `--base`), registers the task, and
+prints the `git fetch` command that copies the reviewed branch back into the source repository.
 
 ## Command surfaces
 

@@ -3,13 +3,16 @@
 //
 // Thin V0 execution bridge. The orchestrator remains the only workflow writer;
 // this module claims controller-issued commands, launches the corresponding
-// Codex worker, converts the bounded terminal result into a controller artifact,
-// and submits it back. No worker writes orchestration state directly.
+// worker (Codex or Claude Code, chosen per worker by the capability profile),
+// converts the bounded terminal result into a controller artifact, and submits
+// it back. No worker writes orchestration state directly.
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
+
+import { loadWorkerRole, type WorkerRole } from '../control-plane/capability-manifest';
 
 import { AgentOrchestrator } from './orchestrator-o0';
 
@@ -58,7 +61,12 @@ class CommandLaunchError extends Error {
 
 export interface CommandExecutorOptions {
   orchestrator?: AgentOrchestrator;
+  /** Codex-compatible executable. Defaults to `AGENT_OS_CODEX_EXECUTABLE`, then `codex`. */
   executable?: string;
+  /** Claude Code executable. Defaults to `AGENT_OS_CLAUDE_EXECUTABLE`, then `claude`. */
+  claudeExecutable?: string;
+  /** Capability profile used to resolve role charters and runners. */
+  capabilityManifestPath?: string;
   timeoutMs?: number;
   runtimeDir?: string;
   maxCommands?: number;
@@ -328,54 +336,225 @@ function launchContext(
   };
 }
 
-async function runCodex(
+interface RunOptions {
+  readonly codexExecutable: string;
+  readonly claudeExecutable: string;
+  readonly capabilityManifestPath?: string;
+  readonly timeoutMs: number;
+  readonly runtimeDir: string;
+}
+
+type LaunchContext = ReturnType<typeof launchContext>;
+
+interface RunnerLaunch {
+  readonly label: string;
+  readonly executable: string;
+  readonly args: readonly string[];
+  readonly stdoutFile: string;
+  readonly readFinal: (stdout: string) => Promise<unknown>;
+}
+
+// Claude Code reviewers may only read the materialized candidate.
+const CLAUDE_REVIEW_TOOLS = [
+  'Read',
+  'Grep',
+  'Glob',
+  'Bash(git status:*)',
+  'Bash(git log:*)',
+  'Bash(git show:*)',
+  'Bash(git diff:*)',
+  'Bash(git rev-parse:*)',
+] as const;
+const CLAUDE_WRITE_TOOLS = ['Edit', 'Write', 'NotebookEdit'] as const;
+// Web tools run outside the Bash sandbox, so they are granted per role only.
+const CLAUDE_WEB_TOOLS = ['WebSearch', 'WebFetch'] as const;
+
+function roleBrief(role: WorkerRole): string {
+  if (role.title === undefined && role.charter === undefined) return '';
+  return [
+    `ROLE: ${role.title ?? role.workerId} (worker ${role.workerId})`,
+    ...(role.charter === undefined ? [] : [role.charter]),
+    'The role brief sets your perspective, priorities, and quality bar. It never widens the task, its owned scope, or the result rules below.',
+    '',
+    '',
+  ].join('\n\n');
+}
+
+function claudeSandboxSettings(autoAllowBash: boolean): string {
+  return JSON.stringify({
+    sandbox: {
+      enabled: true,
+      failIfUnavailable: true,
+      autoAllowBashIfSandboxed: autoAllowBash,
+      allowUnsandboxedCommands: false,
+    },
+  });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseClaudeEnvelope(stdout: string): unknown {
+  const trimmed = stdout.trim();
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    const lastLine = trimmed
+      .split('\n')
+      .filter((line) => line.trim().length > 0)
+      .at(-1);
+    if (lastLine === undefined) throw new Error('empty output');
+    return JSON.parse(lastLine) as unknown;
+  }
+}
+
+function codexLaunch(
+  executable: string,
+  context: LaunchContext,
+  role: WorkerRole,
+  schemaPath: string,
+  finalPath: string,
+): RunnerLaunch {
+  return {
+    label: 'Codex',
+    executable,
+    args: [
+      '--ask-for-approval',
+      'never',
+      '--sandbox',
+      context.sandbox,
+      ...context.extraArgs,
+      ...(role.model === undefined ? [] : ['--model', role.model]),
+      '--cd',
+      context.cwd,
+      'exec',
+      '--json',
+      '--output-schema',
+      schemaPath,
+      '--output-last-message',
+      finalPath,
+      '--skip-git-repo-check',
+      '-',
+    ],
+    stdoutFile: 'events.jsonl',
+    readFinal: async () => JSON.parse(await fs.readFile(finalPath, 'utf8')) as unknown,
+  };
+}
+
+function claudeLaunch(
+  executable: string,
+  context: LaunchContext,
+  role: WorkerRole,
+  schema: Record<string, unknown>,
+  finalPath: string,
+): RunnerLaunch {
+  const common = [
+    '-p',
+    '--output-format',
+    'json',
+    '--json-schema',
+    JSON.stringify(schema),
+    '--no-session-persistence',
+    '--permission-prompts',
+    'none',
+    ...(role.model === undefined ? [] : ['--model', role.model]),
+    ...(role.maxBudgetUsd === undefined ? [] : ['--max-budget-usd', String(role.maxBudgetUsd)]),
+  ];
+  const args =
+    context.sandbox === 'read-only'
+      ? [
+          ...common,
+          '--settings',
+          claudeSandboxSettings(false),
+          '--permission-mode',
+          'dontAsk',
+          '--disallowedTools',
+          ...CLAUDE_WRITE_TOOLS,
+          '--allowedTools',
+          ...CLAUDE_REVIEW_TOOLS,
+          ...(role.webAccess ? CLAUDE_WEB_TOOLS : []),
+        ]
+      : [
+          ...common,
+          '--settings',
+          claudeSandboxSettings(true),
+          '--permission-mode',
+          'acceptEdits',
+          ...context.extraArgs,
+          ...(role.webAccess ? ['--allowedTools', ...CLAUDE_WEB_TOOLS] : []),
+        ];
+  return {
+    label: 'Claude Code',
+    executable,
+    args,
+    stdoutFile: 'result.json',
+    readFinal: async (stdout) => {
+      const envelope = parseClaudeEnvelope(stdout);
+      if (!isRecord(envelope)) throw new Error('result is not a JSON object');
+      if (envelope['is_error'] === true) {
+        throw new Error(`result reported an error (${String(envelope['subtype'] ?? 'unknown')})`);
+      }
+      const structured = envelope['structured_output'];
+      if (structured === undefined || structured === null) {
+        throw new Error('result has no structured_output');
+      }
+      await fs.writeFile(finalPath, `${JSON.stringify(structured, null, 2)}\n`, { mode: 0o600 });
+      return structured;
+    },
+  };
+}
+
+async function runWorker(
   orchestrator: AgentOrchestrator,
   command: AgentCommand,
   state: Awaited<ReturnType<AgentOrchestrator['snapshot']>>,
-  options: Required<Pick<CommandExecutorOptions, 'executable' | 'timeoutMs' | 'runtimeDir'>>,
+  options: RunOptions,
 ): Promise<{ exitCode: number; final: unknown; runDirectory: string }> {
+  let role: WorkerRole;
+  try {
+    role = loadWorkerRole(command.agent, options.capabilityManifestPath);
+  } catch (error) {
+    throw new CommandLaunchError(
+      `worker ${command.agent} role could not be resolved for command ${command.id}`,
+      false,
+      { cause: error },
+    );
+  }
   const context = launchContext(state, command);
   const runDirectory = path.join(options.runtimeDir, 'command-runs', command.id);
   await fs.mkdir(runDirectory, { recursive: true, mode: 0o700 });
+  const schema = commandSchema(command);
   const schemaPath = path.join(runDirectory, 'result.schema.json');
   const finalPath = path.join(runDirectory, 'final.json');
-  const stdoutPath = path.join(runDirectory, 'events.jsonl');
   const stderrPath = path.join(runDirectory, 'stderr.log');
-  await fs.writeFile(schemaPath, `${JSON.stringify(commandSchema(command), null, 2)}\n`, {
+  await fs.writeFile(schemaPath, `${JSON.stringify(schema, null, 2)}\n`, {
     mode: 0o600,
   });
 
-  const prompt = `${controllerSecretFreePrompt(command)}\n\n${resultInstruction(command)}`;
-  const args = [
-    '--ask-for-approval',
-    'never',
-    '--sandbox',
-    context.sandbox,
-    ...context.extraArgs,
-    '--cd',
-    context.cwd,
-    'exec',
-    '--json',
-    '--output-schema',
-    schemaPath,
-    '--output-last-message',
-    finalPath,
-    '--skip-git-repo-check',
-    '-',
-  ];
+  const prompt = `${roleBrief(role)}${controllerSecretFreePrompt(command)}\n\n${resultInstruction(command)}`;
+  const launch =
+    role.runner === 'claude'
+      ? claudeLaunch(options.claudeExecutable, context, role, schema, finalPath)
+      : codexLaunch(options.codexExecutable, context, role, schemaPath, finalPath);
+  const stdoutPath = path.join(runDirectory, launch.stdoutFile);
 
   let child;
   try {
-    child = spawn(options.executable, args, {
+    child = spawn(launch.executable, [...launch.args], {
       cwd: context.cwd,
       env: context.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
     });
   } catch (error) {
-    throw new CommandLaunchError(`Codex command ${command.id} could not be spawned`, false, {
-      cause: error,
-    });
+    throw new CommandLaunchError(
+      `${launch.label} command ${command.id} could not be spawned`,
+      false,
+      {
+        cause: error,
+      },
+    );
   }
 
   let stdout = '';
@@ -398,7 +577,7 @@ async function runCodex(
       clearTimeout(timeout);
       rejectExit(
         new CommandLaunchError(
-          `Codex command ${command.id} failed to start`,
+          `${launch.label} command ${command.id} failed to start`,
           child.pid !== undefined,
           { cause: error },
         ),
@@ -412,7 +591,7 @@ async function runCodex(
 
   if (child.pid === undefined) {
     await completion;
-    throw new CommandLaunchError(`Codex command ${command.id} never started`, false);
+    throw new CommandLaunchError(`${launch.label} command ${command.id} never started`, false);
   }
 
   const agent = commandAgent(state, command);
@@ -429,7 +608,7 @@ async function runCodex(
     child.kill('SIGTERM');
     await completion.catch(() => undefined);
     throw new CommandLaunchError(
-      `Codex command ${command.id} process identity could not be registered`,
+      `${launch.label} command ${command.id} process identity could not be registered`,
       false,
       { cause: error },
     );
@@ -445,17 +624,20 @@ async function runCodex(
 
   if (exitCode !== 0) {
     throw new Error(
-      `Codex command ${command.id} exited non-zero (${String(exitCode)}); terminal claims are not importable`,
+      `${launch.label} command ${command.id} exited non-zero (${String(exitCode)}); terminal claims are not importable`,
     );
   }
 
   let final: unknown;
   try {
-    final = JSON.parse(await fs.readFile(finalPath, 'utf8')) as unknown;
+    final = await launch.readFinal(stdout);
   } catch (error) {
-    throw new Error(`Codex command ${command.id} exited without a parseable structured result`, {
-      cause: error,
-    });
+    throw new Error(
+      `${launch.label} command ${command.id} exited without a parseable structured result`,
+      {
+        cause: error,
+      },
+    );
   }
   return { exitCode, final, runDirectory };
 }
@@ -514,7 +696,7 @@ async function builderArtifact(
   const filesChanged = await builderChangedFiles(task, resultSha);
   const blockers = [...terminal.blockers];
   if (terminal.status !== 'PASS' && blockers.length === 0) {
-    blockers.push(`Codex returned ${terminal.status} without a blocker explanation`);
+    blockers.push(`Worker returned ${terminal.status} without a blocker explanation`);
   }
   return {
     schemaVersion: 1,
@@ -602,7 +784,7 @@ async function integrationArtifact(
   );
   const blockers = [...terminal.blockers];
   if (terminal.status !== 'PASS' && blockers.length === 0) {
-    blockers.push(`Codex returned ${terminal.status} without an integration blocker explanation`);
+    blockers.push(`Worker returned ${terminal.status} without an integration blocker explanation`);
   }
   return {
     schemaVersion: 1,
@@ -630,7 +812,7 @@ async function integrationArtifact(
 async function executeClaimed(
   orchestrator: AgentOrchestrator,
   command: AgentCommand,
-  options: Required<Pick<CommandExecutorOptions, 'executable' | 'timeoutMs' | 'runtimeDir'>>,
+  options: RunOptions,
 ): Promise<CommandExecutionResult> {
   if (!['BUILD', 'CORRECTION', 'REVIEW', 'INTEGRATE'].includes(command.kind)) {
     return {
@@ -642,7 +824,7 @@ async function executeClaimed(
     };
   }
   const state = await orchestrator.snapshot();
-  const run = await runCodex(orchestrator, command, state, options);
+  const run = await runWorker(orchestrator, command, state, options);
   let artifact: BuilderResultArtifact | ReviewResultArtifact | IntegrationResultArtifact;
   if (command.kind === 'REVIEW') {
     artifact = reviewerArtifact(
@@ -697,9 +879,16 @@ export async function runCommandExecutor(
   options: CommandExecutorOptions = {},
 ): Promise<CommandExecutionResult[]> {
   const orchestrator = options.orchestrator ?? new AgentOrchestrator();
-  const executable = options.executable ?? process.env['AGENT_OS_CODEX_EXECUTABLE'] ?? 'codex';
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const runtimeDir = path.resolve(options.runtimeDir ?? orchestrator.runtimeDir);
+  const runOptions: RunOptions = {
+    codexExecutable: options.executable ?? process.env['AGENT_OS_CODEX_EXECUTABLE'] ?? 'codex',
+    claudeExecutable:
+      options.claudeExecutable ?? process.env['AGENT_OS_CLAUDE_EXECUTABLE'] ?? 'claude',
+    ...(options.capabilityManifestPath === undefined
+      ? {}
+      : { capabilityManifestPath: options.capabilityManifestPath }),
+    timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    runtimeDir: path.resolve(options.runtimeDir ?? orchestrator.runtimeDir),
+  };
   const maxCommands = options.maxCommands ?? Number.POSITIVE_INFINITY;
   const results: CommandExecutionResult[] = [];
 
@@ -708,13 +897,7 @@ export async function runCommandExecutor(
     if (command === undefined) break;
     options.onEvent?.(`${command.kind} ${command.taskId} → ${command.agent}`);
     try {
-      results.push(
-        await executeClaimed(orchestrator, command, {
-          executable,
-          timeoutMs,
-          runtimeDir,
-        }),
-      );
+      results.push(await executeClaimed(orchestrator, command, runOptions));
     } catch (error) {
       if (error instanceof CommandLaunchError && !error.processStarted) {
         await orchestrator.releaseNeverStartedCommand(command.id, error.message);
