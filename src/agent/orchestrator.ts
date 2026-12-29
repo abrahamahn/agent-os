@@ -8,30 +8,27 @@ import { ValidationEvidenceStore } from '../validation/validation-evidence';
 
 import { HostValidationRunner } from './host-validation';
 import {
-  acceptedReviews,
-  activeTask,
+  applyAcceptedArtifact,
+  applyRejectedArtifact,
+  verifyArtifactSubmission,
+} from './orchestrator-artifacts';
+import {
+  dispatchNextIntegration,
+  dispatchPendingReviews,
+  dispatchReadyTasks,
+  enqueueReviewPassedTasks,
+  pruneStaleIntegrationQueue,
+  reconcileExitedAgents,
+  unblockReadyDependencies,
+  verifyIntegrationClaim,
+  verifyReviewClaim,
+} from './orchestrator-reconcile';
+import {
   addEvent,
   agentById,
-  buildPrompt,
-  capturedCandidateExists,
-  commandIsActiveIntegration,
-  completeCommand,
   ensureAgent,
-  git,
-  integrationBindingMatches,
-  integrationEntryFromReview,
-  integrationPrompt,
-  invalidateIntegrationForReview,
-  materializeReviewCandidate,
-  pathsOverlap,
-  releaseAgent,
   reviewPrompt,
-  reviewTruth,
   taskById,
-  validationPrompt,
-  verifyGitCandidate,
-  verifyRegisteredReviewMaterialization,
-  verifyReviewMaterialization,
   verifyReviewSessionEnvironment,
 } from './orchestrator-review';
 import {
@@ -45,13 +42,12 @@ import {
   readState,
   releaseLock,
   requiredText,
-  sameProcess,
   sameSecret,
   stringList,
   trustedDirectory,
   writeState,
 } from './orchestrator-state';
-import { captureGitCandidate, parseWorkerEnvironment } from './worker-workspace';
+import { parseWorkerEnvironment } from './worker-workspace';
 
 import type {
   AgentCommand,
@@ -63,12 +59,10 @@ import type {
   OrchestratorOptions,
   ReconcileResult,
   ReviewExecutionBinding,
-  ReviewMaterialization,
   StoredArtifact,
   TaskContract,
   TaskRecord,
 } from './orchestrator-types';
-import type { CapturedCandidate } from './worker-workspace';
 
 export class AgentOrchestrator {
   readonly runtimeDir: string;
@@ -440,290 +434,15 @@ export class AgentOrchestrator {
     return this.withState(async (state, now) => {
       const initialSequence = state.sequence;
       const initialCommandIds = new Set(state.commands.map((command) => command.id));
+      const issueCommand = this.createCommand.bind(this);
 
-      for (const agent of state.agents) {
-        if (
-          agent.pid !== undefined &&
-          ['WORKING', 'REVIEWING', 'INTEGRATING', 'VALIDATING'].includes(agent.lifecycle) &&
-          !(await sameProcess(agent.pid, agent.processStartTicks))
-        ) {
-          const active = state.commands.find(
-            (command) =>
-              command.agent === agent.id &&
-              command.taskId === agent.currentTask &&
-              command.status === 'CLAIMED',
-          );
-          if (active !== undefined) {
-            active.status = 'CANCELLED';
-            const task = taskById(state, active.taskId);
-            if (active.kind === 'INTEGRATE') {
-              const entry = state.integrationQueue
-                .slice()
-                .reverse()
-                .find(
-                  (candidate) => candidate.taskId === task.id && candidate.status === 'INTEGRATING',
-                );
-              const integration = task.integration;
-              let unchanged = false;
-              let observed = 'integration worktree could not be inspected';
-              if (entry !== undefined && integration !== undefined) {
-                try {
-                  const [head, tree, branch, dirty] = await Promise.all([
-                    git(
-                      integration.worktree,
-                      ['rev-parse', 'HEAD'],
-                      integration.gitControlDirectory,
-                    ),
-                    git(
-                      integration.worktree,
-                      ['rev-parse', 'HEAD^{tree}'],
-                      integration.gitControlDirectory,
-                    ),
-                    git(
-                      integration.worktree,
-                      ['branch', '--show-current'],
-                      integration.gitControlDirectory,
-                    ),
-                    git(
-                      integration.worktree,
-                      ['status', '--porcelain'],
-                      integration.gitControlDirectory,
-                    ),
-                  ]);
-                  unchanged =
-                    head.toLowerCase() === entry.expectedPredecessorSha &&
-                    branch === integration.branch &&
-                    dirty.length === 0;
-                  observed = `HEAD ${head.toLowerCase()} tree ${tree.toLowerCase()} branch ${branch || '(detached)'} clean ${String(dirty.length === 0)}`;
-                } catch (error) {
-                  observed = error instanceof Error ? error.message : String(error);
-                }
-              }
-              releaseAgent(state, agent.id, now);
-              if (unchanged && entry !== undefined) {
-                entry.status = 'QUEUED';
-                task.status = 'READY_FOR_INTEGRATION';
-                delete task.blocker;
-                addEvent(
-                  state,
-                  now,
-                  'INTEGRATION_RETRY_SAFE',
-                  `No Git effect observed after worker exit; ${observed}`,
-                  { taskId: task.id, agent: agent.id },
-                );
-              } else {
-                if (entry !== undefined) {
-                  entry.status = 'REMOVED';
-                  entry.failureCode = 'INTEGRATION_OUTCOME_UNKNOWN';
-                }
-                task.status = 'BLOCKED';
-                task.blocker = `INTEGRATION_RECONCILIATION_REQUIRED: ${observed}; do not resume until the Git effect is classified`;
-                addEvent(state, now, 'INTEGRATION_RECONCILIATION_REQUIRED', task.blocker, {
-                  taskId: task.id,
-                  agent: agent.id,
-                });
-              }
-            } else {
-              this.createCommand(
-                state,
-                task,
-                agent,
-                active.kind,
-                `Resume ${active.kind} for ${task.id} after unexpected process exit. Reconcile the current worktree and do not claim completion without a terminal artifact.\n\n${active.prompt}`,
-                now,
-              );
-              agent.lifecycle = 'DISPATCHED';
-            }
-          } else {
-            releaseAgent(state, agent.id, now);
-          }
-          delete agent.pid;
-          delete agent.processStartTicks;
-          addEvent(state, now, 'AGENT_EXITED', `${agent.id} exited; process state reconciled`, {
-            ...(active === undefined ? {} : { taskId: active.taskId }),
-            agent: agent.id,
-          });
-        }
-      }
-
-      for (const task of state.tasks) {
-        if (
-          task.status === 'BLOCKED' &&
-          task.blocker?.startsWith('Waiting for dependencies:') === true &&
-          task.dependencies.every((id) => taskById(state, id).status === 'ACCEPTED')
-        ) {
-          task.status = 'READY';
-          delete task.blocker;
-          task.updatedAt = now;
-          addEvent(state, now, 'DEPENDENCIES_READY', `${task.id} dependencies accepted`, {
-            taskId: task.id,
-          });
-        }
-      }
-
-      const orderedTasks = state.tasks
-        .filter((task) => task.status === 'READY')
-        .sort(
-          (left, right) =>
-            left.priority - right.priority || left.createdAt.localeCompare(right.createdAt),
-        );
-      for (const task of orderedTasks) {
-        const agent = agentById(state, task.ownerAgent);
-        const conflict = state.tasks.find(
-          (candidate) =>
-            candidate.id !== task.id &&
-            activeTask(candidate.status) &&
-            pathsOverlap(task.ownedPaths, candidate.ownedPaths),
-        );
-        if (agent.lifecycle !== 'IDLE' || conflict !== undefined) continue;
-        this.createCommand(state, task, agent, 'BUILD', buildPrompt(task), now);
-        task.status = 'DISPATCHED';
-        task.updatedAt = now;
-      }
-
-      for (const task of state.tasks.filter(
-        (candidate) =>
-          candidate.status === 'READY_FOR_REVIEW' || candidate.status === 'REVIEW_RETRYABLE',
-      )) {
-        if ((await verifyRegisteredReviewMaterialization(task)).length > 0) continue;
-        const reviewer = agentById(state, task.reviewerAgent);
-        if (reviewer.lifecycle !== 'IDLE') continue;
-        this.createCommand(state, task, reviewer, 'REVIEW', reviewPrompt(task), now);
-        task.status = 'READY_FOR_REVIEW';
-        delete task.blocker;
-        task.updatedAt = now;
-      }
-
-      for (const entry of state.integrationQueue.filter((candidate) =>
-        ['QUEUED', 'INTEGRATING', 'VALIDATING'].includes(candidate.status),
-      )) {
-        const task = taskById(state, entry.taskId);
-        const truth = reviewTruth(state, task);
-        const bindingConflict = !integrationBindingMatches(entry, task, truth);
-        const candidateExists = await capturedCandidateExists(task, this.runtimeDir);
-        const predecessorMatches =
-          entry.expectedPredecessorSha === (state.integratedSha ?? task.baseSha);
-        if (!bindingConflict && candidateExists && predecessorMatches) continue;
-        entry.status = 'REMOVED';
-        entry.reviewSupersessionState = 'SUPERSEDED';
-        for (const command of state.commands.filter(
-          (candidate) => candidate.taskId === task.id && commandIsActiveIntegration(candidate),
-        )) {
-          const wasPending = command.status === 'PENDING';
-          command.status = 'CANCELLED';
-          command.completedAt = now;
-          if (wasPending) releaseAgent(state, command.agent, now);
-        }
-        if (!predecessorMatches && !bindingConflict && candidateExists) {
-          task.status = 'REVIEW_PASS';
-          delete task.blocker;
-          addEvent(
-            state,
-            now,
-            'INTEGRATION_PREDECESSOR_ADVANCED',
-            `${task.id} will be rebound to ${state.integratedSha ?? task.baseSha}`,
-            { taskId: task.id },
-          );
-        } else if (truth.invalidated === true) {
-          entry.failureCode = 'REVIEW_INVALIDATED';
-          task.status = truth.verdict === 'CHANGES_REQUIRED' ? 'CHANGES_REQUIRED' : 'BLOCKED';
-          task.blocker = `REVIEW_INVALIDATED: ${truth.reason}`;
-          addEvent(state, now, 'REVIEW_INVALIDATED', task.blocker, {
-            taskId: task.id,
-          });
-        } else if (truth.conflict || bindingConflict) {
-          entry.failureCode = 'REVIEW_STATE_CONFLICT';
-          task.status = 'BLOCKED';
-          task.blocker = `REVIEW_STATE_CONFLICT: ${truth.conflict ? truth.reason : 'queued integration review binding is stale or incomplete'}`;
-          addEvent(state, now, 'REVIEW_STATE_CONFLICT', task.blocker, {
-            taskId: task.id,
-          });
-        } else if (!candidateExists) {
-          task.status = 'BLOCKED';
-          task.blocker = `CANDIDATE_SHA_MISSING: ${task.candidateSha ?? entry.sourceSha}`;
-          addEvent(state, now, 'CANDIDATE_SHA_MISSING', task.blocker, {
-            taskId: task.id,
-          });
-        } else {
-          task.status = 'READY_FOR_REVIEW';
-          task.blocker = truth.reason;
-        }
-        task.updatedAt = now;
-      }
-
-      for (const task of state.tasks.filter((candidate) => candidate.status === 'REVIEW_PASS')) {
-        if (!task.dependencies.every((id) => taskById(state, id).status === 'ACCEPTED')) continue;
-        const truth = reviewTruth(state, task);
-        if (!truth.eligible) {
-          task.status = truth.conflict ? 'BLOCKED' : 'READY_FOR_REVIEW';
-          task.blocker = truth.conflict ? `REVIEW_STATE_CONFLICT: ${truth.reason}` : truth.reason;
-          task.updatedAt = now;
-          if (truth.conflict) {
-            addEvent(state, now, 'REVIEW_STATE_CONFLICT', task.blocker, {
-              taskId: task.id,
-            });
-          }
-          continue;
-        }
-        if (task.candidateSha === undefined) throw new Error('review truth lost its candidate SHA');
-        if (!(await capturedCandidateExists(task, this.runtimeDir))) {
-          task.status = 'BLOCKED';
-          task.blocker = `CANDIDATE_SHA_MISSING: ${task.candidateSha}`;
-          task.updatedAt = now;
-          addEvent(state, now, 'CANDIDATE_SHA_MISSING', task.blocker, {
-            taskId: task.id,
-          });
-          continue;
-        }
-        if (
-          state.integrationQueue.some(
-            (entry) =>
-              entry.taskId === task.id &&
-              integrationBindingMatches(entry, task, truth) &&
-              !['SUPERSEDED', 'REMOVED'].includes(entry.status),
-          )
-        ) {
-          task.status = 'READY_FOR_INTEGRATION';
-          continue;
-        }
-        state.integrationQueue.push(integrationEntryFromReview(state, task, truth, now));
-        task.status = 'READY_FOR_INTEGRATION';
-        task.updatedAt = now;
-        addEvent(state, now, 'INTEGRATION_QUEUED', `${task.id} queued at ${task.candidateSha}`, {
-          taskId: task.id,
-        });
-      }
-
-      const integrationBusy = state.integrationQueue.some((entry) =>
-        ['INTEGRATING', 'VALIDATING'].includes(entry.status),
-      );
-      const nextIntegration = integrationBusy
-        ? undefined
-        : state.integrationQueue.find((entry) => {
-            if (entry.status !== 'QUEUED') return false;
-            const task = taskById(state, entry.taskId);
-            return (
-              integrationBindingMatches(entry, task, reviewTruth(state, task)) &&
-              task.dependencies.every((id) => taskById(state, id).status === 'ACCEPTED')
-            );
-          });
-      if (nextIntegration !== undefined) {
-        const task = taskById(state, nextIntegration.taskId);
-        const integration = task.integration;
-        if (integration !== undefined) {
-          const integrator = agentById(state, integration.agent);
-          if (integrator.lifecycle === 'IDLE') {
-            this.createCommand(
-              state,
-              task,
-              integrator,
-              'INTEGRATE',
-              integrationPrompt(state, task),
-              now,
-            );
-          }
-        }
-      }
+      await reconcileExitedAgents(state, now, issueCommand);
+      unblockReadyDependencies(state, now);
+      dispatchReadyTasks(state, now, issueCommand);
+      await dispatchPendingReviews(state, now, issueCommand);
+      await pruneStaleIntegrationQueue(state, now, this.runtimeDir);
+      await enqueueReviewPassedTasks(state, now, this.runtimeDir);
+      dispatchNextIntegration(state, now, issueCommand);
 
       return {
         changed: state.sequence !== initialSequence,
@@ -745,111 +464,17 @@ export class AgentOrchestrator {
       );
       if (command === undefined) return undefined;
       const task = taskById(state, command.taskId);
-      if (command.kind === 'REVIEW') {
-        const binding = command.reviewBinding;
-        const environment = agent.reviewEnvironment;
-        const errors: string[] = [];
-        if (binding === undefined)
-          errors.push('REVIEW_MATERIALIZATION_MISMATCH: command binding is missing');
-        if (environment === undefined)
-          errors.push('CANDIDATE_UNAVAILABLE: reviewer session is not registered');
-        if (binding !== undefined && environment !== undefined) {
-          if (
-            binding.reviewerSessionId !== agent.sessionId ||
-            binding.reviewerSessionId !== environment.sessionId
-          )
-            errors.push('REVIEW_MATERIALIZATION_MISMATCH: reviewer session does not match command');
-          errors.push(...(await verifyReviewSessionEnvironment(task, environment)));
-        }
-        if (errors.length > 0) {
-          command.status = 'CANCELLED';
-          command.completedAt = now;
-          task.status = 'REVIEW_RETRYABLE';
-          task.blocker = errors.join('; ');
-          task.updatedAt = now;
-          releaseAgent(state, agent.id, now);
-          addEvent(state, now, 'REVIEW_RETRYABLE', task.blocker, {
-            taskId: task.id,
-            agent: agent.id,
-          });
-          return undefined;
-        }
+      if (
+        command.kind === 'REVIEW' &&
+        !(await verifyReviewClaim(state, task, agent, command, now))
+      ) {
+        return undefined;
       }
-      if (command.kind === 'INTEGRATE') {
-        const entry = state.integrationQueue
-          .slice()
-          .reverse()
-          .find((candidate) => candidate.taskId === task.id && candidate.status === 'QUEUED');
-        const truth = reviewTruth(state, task);
-        const candidateExists = await capturedCandidateExists(task, this.runtimeDir);
-        const dependenciesAccepted = task.dependencies.every(
-          (id) => taskById(state, id).status === 'ACCEPTED',
-        );
-        let integrationEnvironmentReady = false;
-        const integration = task.integration;
-        if (integration !== undefined) {
-          const expectedBase = entry?.expectedPredecessorSha ?? state.integratedSha ?? task.baseSha;
-          try {
-            const actualRoot = path.resolve(
-              await git(
-                integration.worktree,
-                ['rev-parse', '--show-toplevel'],
-                integration.gitControlDirectory,
-              ),
-            );
-            const branch = await git(
-              integration.worktree,
-              ['branch', '--show-current'],
-              integration.gitControlDirectory,
-            );
-            const head = await git(
-              integration.worktree,
-              ['rev-parse', 'HEAD'],
-              integration.gitControlDirectory,
-            );
-            const dirty = await git(
-              integration.worktree,
-              ['status', '--porcelain'],
-              integration.gitControlDirectory,
-            );
-            integrationEnvironmentReady =
-              actualRoot === path.resolve(integration.worktree) &&
-              branch === integration.branch &&
-              head.toLowerCase() === expectedBase &&
-              dirty.length === 0;
-          } catch {
-            integrationEnvironmentReady = false;
-          }
-        }
-        if (
-          entry === undefined ||
-          !integrationBindingMatches(entry, task, truth) ||
-          !candidateExists ||
-          !dependenciesAccepted ||
-          entry.expectedPredecessorSha !== (state.integratedSha ?? task.baseSha) ||
-          !integrationEnvironmentReady
-        ) {
-          command.status = 'CANCELLED';
-          command.completedAt = now;
-          if (entry !== undefined) {
-            entry.status = 'REMOVED';
-            entry.reviewSupersessionState = 'SUPERSEDED';
-            entry.failureCode =
-              truth.invalidated === true ? 'REVIEW_INVALIDATED' : 'REVIEW_STATE_CONFLICT';
-          }
-          task.status = truth.verdict === 'CHANGES_REQUIRED' ? 'CHANGES_REQUIRED' : 'BLOCKED';
-          task.blocker = `${truth.invalidated === true ? 'REVIEW_INVALIDATED' : 'REVIEW_STATE_CONFLICT'}: ${!candidateExists ? 'candidate exact SHA/tree is unavailable in the durable controller store' : !dependenciesAccepted ? 'dependencies are no longer accepted' : entry?.expectedPredecessorSha !== (state.integratedSha ?? task.baseSha) ? 'integration predecessor binding is stale' : !integrationEnvironmentReady ? 'integrator worktree is not clean at the accepted predecessor' : truth.reason}`;
-          task.updatedAt = now;
-          releaseAgent(state, agent.id, now);
-          addEvent(
-            state,
-            now,
-            truth.invalidated === true ? 'REVIEW_INVALIDATED' : 'REVIEW_STATE_CONFLICT',
-            task.blocker,
-            { taskId: task.id, agent: agent.id },
-          );
-          return undefined;
-        }
+      if (
+        command.kind === 'INTEGRATE' &&
+        !(await verifyIntegrationClaim(state, task, agent, command, now, this.runtimeDir))
+      ) {
+        return undefined;
       }
       command.status = 'CLAIMED';
       command.claimedAt = now;
@@ -891,7 +516,6 @@ export class AgentOrchestrator {
     const artifact = parseAgentArtifact(input);
     const before = await this.snapshot();
     const task = taskById(before, artifact.taskId);
-    let verificationErrors: string[] = [];
     const identicalReplay = before.artifacts.find(
       (stored) => stored.artifact.idempotencyKey === artifact.idempotencyKey,
     );
@@ -901,256 +525,13 @@ export class AgentOrchestrator {
       }
       return structuredClone(identicalReplay);
     }
-    const command = before.commands.find((candidate) => candidate.id === artifact.commandId);
-    const expectedKinds: readonly CommandKind[] =
-      artifact.kind === 'BUILDER_RESULT'
-        ? ['BUILD', 'CORRECTION']
-        : artifact.kind === 'REVIEW_RESULT'
-          ? ['REVIEW']
-          : artifact.kind === 'INTEGRATION_RESULT'
-            ? ['INTEGRATE']
-            : ['VALIDATE'];
-    const agent = before.agents.find((candidate) => candidate.id === artifact.agent);
-    if (command === undefined) verificationErrors.push('artifact commandId is unknown');
-    else {
-      if (command.status !== 'CLAIMED') verificationErrors.push('artifact command is not claimed');
-      if (command.taskId !== artifact.taskId)
-        verificationErrors.push('artifact command task mismatch');
-      if (command.agent !== artifact.agent)
-        verificationErrors.push('artifact command agent mismatch');
-      if (!expectedKinds.includes(command.kind))
-        verificationErrors.push('artifact type does not match command');
-      if (command.generation !== artifact.generation)
-        verificationErrors.push('artifact generation does not match command');
-      if (command.sessionId !== artifact.sessionId)
-        verificationErrors.push('artifact session does not match command');
-      if (!sameSecret(command.artifactToken, artifact.artifactToken))
-        verificationErrors.push('artifact authentication token is invalid');
-    }
-    if (agent?.sessionId !== artifact.sessionId)
-      verificationErrors.push('artifact session is not the registered agent session');
-    const payloadCandidateSha =
-      artifact.kind === 'BUILDER_RESULT'
-        ? artifact.resultSha
-        : artifact.kind === 'REVIEW_RESULT'
-          ? artifact.reviewedSha
-          : artifact.kind === 'INTEGRATION_RESULT'
-            ? artifact.sourceSha
-            : artifact.resultSha;
-    if (artifact.candidateSha !== payloadCandidateSha)
-      verificationErrors.push('artifact candidateSha does not match its result payload');
-    const authorizationFailed = verificationErrors.length > 0;
 
-    let capturedCandidate: CapturedCandidate | undefined;
-    let reviewMaterialization: ReviewMaterialization | undefined;
-
-    if (artifact.kind === 'BUILDER_RESULT') {
-      const builder = agentById(before, task.ownerAgent);
-      if (artifact.agent !== task.ownerAgent)
-        verificationErrors.push(`builder must be ${task.ownerAgent}`);
-      if (artifact.worktree !== task.worktree)
-        verificationErrors.push('artifact worktree does not match task');
-      if (artifact.branch !== task.branch)
-        verificationErrors.push('artifact branch does not match task');
-      if (artifact.baseSha !== task.baseSha)
-        verificationErrors.push('artifact base SHA does not match task');
-      if (
-        builder.environment !== undefined &&
-        (builder.environment.workspace !== artifact.worktree ||
-          builder.environment.branch !== artifact.branch ||
-          builder.environment.baseSha !== artifact.baseSha ||
-          builder.environment.gitControlDirectory !== task.gitControlDirectory)
-      ) {
-        verificationErrors.push(
-          'builder result does not match its registered execution environment',
-        );
-      }
-      if (artifact.status === 'PASS') {
-        verificationErrors = verificationErrors.concat(
-          await verifyGitCandidate({
-            worktree: artifact.worktree,
-            branch: artifact.branch,
-            baseSha: artifact.baseSha,
-            resultSha: artifact.resultSha,
-            filesChanged: artifact.filesChanged,
-            ...(task.gitControlDirectory === undefined
-              ? {}
-              : { gitControlDirectory: task.gitControlDirectory }),
-            ...(task.status === 'CHANGES_REQUIRED' && task.candidateSha !== undefined
-              ? { previousSha: task.candidateSha }
-              : {}),
-          }),
-        );
-        if (artifact.resultSha === artifact.baseSha)
-          verificationErrors.push('builder result must change the base SHA');
-        if (verificationErrors.length === 0) {
-          capturedCandidate = await captureGitCandidate({
-            taskId: task.id,
-            worktree: task.worktree,
-            candidateSha: artifact.resultSha,
-            storeGitDirectory: path.join(this.runtimeDir, 'object-store.git'),
-            ...(task.gitControlDirectory === undefined
-              ? {}
-              : { gitControlDirectory: task.gitControlDirectory }),
-            now: this.now(),
-          });
-          reviewMaterialization = await materializeReviewCandidate(
-            this.runtimeDir,
-            task.id,
-            task.generation,
-            capturedCandidate,
-            this.now().toISOString(),
-          );
-        }
-      } else if (artifact.blockers.length === 0) {
-        verificationErrors.push(`${artifact.status} builder result requires blockers`);
-      }
-    } else if (artifact.kind === 'REVIEW_RESULT') {
-      const binding = command?.reviewBinding;
-      if (binding === undefined) {
-        verificationErrors.push(
-          'REVIEW_MATERIALIZATION_MISMATCH: review command binding is missing',
-        );
-      } else if (
-        binding.taskId !== artifact.taskId ||
-        binding.generation !== artifact.generation ||
-        binding.commandId !== artifact.commandId ||
-        binding.reviewerAgent !== artifact.agent ||
-        binding.reviewerSessionId !== artifact.sessionId ||
-        binding.candidateSha !== artifact.reviewedSha ||
-        binding.candidateTreeSha !== artifact.candidateTreeSha ||
-        binding.materializationId !== artifact.reviewMaterializationId ||
-        binding.reviewCheckout !== artifact.reviewCheckout ||
-        binding.durableCandidateRef !== artifact.durableCandidateRef ||
-        binding.durableStoreGitDirectory !== artifact.durableStoreGitDirectory
-      ) {
-        verificationErrors.push(
-          'REVIEW_MATERIALIZATION_MISMATCH: artifact disagrees with structured command binding',
-        );
-      }
-      verificationErrors = verificationErrors.concat(
-        await verifyReviewMaterialization(task, artifact),
-      );
-      if (artifact.agent !== task.reviewerAgent)
-        verificationErrors.push(`reviewer must be ${task.reviewerAgent}`);
-      if (artifact.agent === task.ownerAgent)
-        verificationErrors.push('builder may not self-approve');
-      if (agent?.reviewEnvironment === undefined) {
-        verificationErrors.push(
-          'CANDIDATE_UNAVAILABLE: reviewer session environment is not registered',
-        );
-      } else {
-        verificationErrors.push(
-          ...(await verifyReviewSessionEnvironment(task, agent.reviewEnvironment)),
-        );
-      }
-      if (artifact.reviewedSha !== task.candidateSha)
-        verificationErrors.push('reviewed SHA is not the current candidate');
-      if (artifact.status === 'PASS' && task.negativeReviewShas.includes(artifact.reviewedSha)) {
-        verificationErrors.push(
-          'REVIEW_INVALIDATED: candidate SHA has an authoritative negative-review fence',
-        );
-      }
-      if (artifact.status === 'CHANGES_REQUIRED' && artifact.findings.length === 0) {
-        verificationErrors.push('CHANGES_REQUIRED review must contain findings');
-      }
-    } else if (artifact.kind === 'INTEGRATION_RESULT') {
-      const integration = task.integration;
-      const truth = reviewTruth(before, task);
-      if (!truth.eligible) {
-        verificationErrors.push(`REVIEW_STATE_CONFLICT: ${truth.reason}`);
-      }
-      const queueEntry = before.integrationQueue.find(
-        (entry) =>
-          entry.taskId === task.id &&
-          entry.sourceSha === artifact.sourceSha &&
-          entry.status === 'INTEGRATING',
-      );
-      if (queueEntry === undefined) {
-        verificationErrors.push('integration candidate is not an active exact-SHA queue entry');
-      } else if (!integrationBindingMatches(queueEntry, task, truth)) {
-        verificationErrors.push('REVIEW_STATE_CONFLICT: integration review binding is stale');
-      }
-      if (integration === undefined) verificationErrors.push('task has no integration contract');
-      else {
-        const integrator = agentById(before, integration.agent);
-        if (artifact.agent !== integration.agent)
-          verificationErrors.push(`integrator must be ${integration.agent}`);
-        if (artifact.worktree !== path.resolve(integration.worktree))
-          verificationErrors.push('integration worktree mismatch');
-        if (artifact.branch !== integration.branch)
-          verificationErrors.push('integration branch mismatch');
-        if (
-          integrator.environment !== undefined &&
-          (integrator.environment.workspace !== artifact.worktree ||
-            integrator.environment.branch !== artifact.branch ||
-            integrator.environment.gitControlDirectory !== integration.gitControlDirectory)
-        ) {
-          verificationErrors.push(
-            'integration result does not match the integrator execution environment',
-          );
-        }
-      }
-      if (artifact.sourceSha !== task.candidateSha)
-        verificationErrors.push('integration source is not reviewed candidate');
-      if (
-        artifact.baseSha !== queueEntry?.expectedPredecessorSha ||
-        artifact.baseSha !== (before.integratedSha ?? task.baseSha)
-      )
-        verificationErrors.push('integration base is not current accepted predecessor');
-      if (artifact.status === 'PASS') {
-        verificationErrors = verificationErrors.concat(
-          await verifyGitCandidate({
-            worktree: artifact.worktree,
-            branch: artifact.branch,
-            baseSha: artifact.baseSha,
-            resultSha: artifact.resultSha,
-            filesChanged: artifact.filesChanged,
-            ...(integration?.gitControlDirectory === undefined
-              ? {}
-              : { gitControlDirectory: integration.gitControlDirectory }),
-          }),
-        );
-      } else if (artifact.blockers.length === 0) {
-        verificationErrors.push(`${artifact.status} integration result requires blockers`);
-      }
-    } else {
-      const validation = task.validation;
-      if (validation === undefined) verificationErrors.push('task has no validation contract');
-      else if (artifact.agent !== validation.agent)
-        verificationErrors.push(`validator must be ${validation.agent}`);
-      const queueEntry = before.integrationQueue
-        .slice()
-        .reverse()
-        .find((entry) => entry.taskId === task.id && entry.status === 'VALIDATING');
-      if (!reviewTruth(before, task).eligible) {
-        verificationErrors.push('REVIEW_STATE_CONFLICT: validation candidate lost review truth');
-      }
-      if (queueEntry?.status !== 'VALIDATING') {
-        verificationErrors.push('validation candidate is not in VALIDATING state');
-      }
-      if (artifact.resultSha !== queueEntry?.resultSha)
-        verificationErrors.push('validation SHA is not integrated result');
-      if (artifact.status === 'PASS' && validation !== undefined) {
-        const evidence = await Promise.all(
-          artifact.evidenceIds.map((id) => this.evidenceLookup(id)),
-        );
-        for (const check of validation.checks) {
-          const matching = evidence.find(
-            (entry) =>
-              entry?.state === 'PASS' &&
-              entry.identity.candidateSha === artifact.resultSha &&
-              entry.identity.checkId === check.checkId &&
-              (check.environmentFingerprint === undefined ||
-                entry.identity.environmentFingerprint === check.environmentFingerprint),
-          );
-          if (matching === undefined)
-            verificationErrors.push(`missing exact-SHA PASS evidence for ${check.checkId}`);
-        }
-      } else if (artifact.status !== 'PASS' && artifact.blockers.length === 0) {
-        verificationErrors.push(`${artifact.status} validation result requires blockers`);
-      }
-    }
+    const { verificationErrors, authorizationFailed, capturedCandidate, reviewMaterialization } =
+      await verifyArtifactSubmission(before, task, artifact, {
+        runtimeDir: this.runtimeDir,
+        now: this.now,
+        evidenceLookup: this.evidenceLookup,
+      });
 
     return this.withState((state, now) => {
       const concurrentReplay = state.artifacts.find(
@@ -1185,311 +566,31 @@ export class AgentOrchestrator {
         receivedAt: now,
       };
       state.artifacts.push(stored);
+      const issueCommand = this.createCommand.bind(this);
       if (verificationErrors.length > 0) {
-        if (authorizationFailed) {
-          addEvent(state, now, 'ARTIFACT_AUTHORIZATION_REJECTED', verificationErrors.join('; '), {
-            taskId: currentTask.id,
-            agent: artifact.agent,
-          });
-          return structuredClone(stored);
-        }
-        // The controller authenticated this terminal result but rejected its
-        // semantics/evidence. Settle that exact claimed command so restart cannot
-        // replay it as active; forged artifacts never reach this branch.
-        if (liveCommand?.status === 'CLAIMED') {
-          liveCommand.status = 'CANCELLED';
-          liveCommand.completedAt = now;
-          const resultAgent = state.agents.find((candidate) => candidate.id === artifact.agent);
-          if (resultAgent?.currentTask === currentTask.id) {
-            releaseAgent(state, resultAgent.id, now);
-          }
-        }
-        if (verificationErrors.some((error) => error.startsWith('REVIEW_STATE_CONFLICT:'))) {
-          currentTask.status = 'BLOCKED';
-          currentTask.blocker = verificationErrors
-            .filter((error) => error.startsWith('REVIEW_STATE_CONFLICT:'))
-            .join('; ');
-          for (const entry of state.integrationQueue.filter(
-            (candidate) =>
-              candidate.taskId === currentTask.id &&
-              ['QUEUED', 'INTEGRATING', 'VALIDATING'].includes(candidate.status),
-          )) {
-            entry.status = 'REMOVED';
-            entry.failureCode = 'REVIEW_STATE_CONFLICT';
-          }
-          addEvent(state, now, 'REVIEW_STATE_CONFLICT', currentTask.blocker, {
-            taskId: currentTask.id,
-            agent: artifact.agent,
-          });
-        }
-        if (
-          artifact.kind === 'REVIEW_RESULT' &&
-          verificationErrors.some(
-            (error) =>
-              error.startsWith('REVIEW_MATERIALIZATION_MISMATCH:') ||
-              error.startsWith('CANDIDATE_UNAVAILABLE:'),
-          )
-        ) {
-          currentTask.status = 'REVIEW_RETRYABLE';
-          currentTask.blocker = verificationErrors.join('; ');
-          currentTask.updatedAt = now;
-          addEvent(state, now, 'REVIEW_RETRYABLE', currentTask.blocker, {
-            taskId: currentTask.id,
-            agent: artifact.agent,
-          });
-        }
-        if (artifact.kind === 'BUILDER_RESULT') {
-          currentTask.status = 'CHANGES_REQUIRED';
-          currentTask.blocker = verificationErrors.join('; ');
-          currentTask.updatedAt = now;
-          const owner = agentById(state, currentTask.ownerAgent);
-          releaseAgent(state, owner.id, now);
-          currentTask.generation += 1;
-          this.createCommand(
-            state,
-            currentTask,
-            owner,
-            'CORRECTION',
-            `CORRECT ${currentTask.id}. Result reconciliation failed:\n${verificationErrors.map((error) => `- ${error}`).join('\n')}\nProduce a new committed SHA and resubmit the complete result artifact.`,
-            now,
-          );
-        }
-        addEvent(state, now, 'ARTIFACT_REJECTED', verificationErrors.join('; '), {
-          taskId: currentTask.id,
-          agent: artifact.agent,
-        });
+        applyRejectedArtifact(
+          state,
+          currentTask,
+          liveCommand,
+          artifact,
+          verificationErrors,
+          authorizationFailed,
+          now,
+          issueCommand,
+        );
         return structuredClone(stored);
       }
 
-      if (artifact.kind === 'BUILDER_RESULT') {
-        completeCommand(state, artifact.commandId, now);
-        releaseAgent(state, artifact.agent, now);
-        if (artifact.status === 'PASS') {
-          for (const priorReview of acceptedReviews(state, currentTask.id)) {
-            priorReview.supersededAt = now;
-            priorReview.supersededReason = `candidate replaced by ${artifact.resultSha}`;
-          }
-          for (const entry of state.integrationQueue.filter(
-            (candidate) =>
-              candidate.taskId === currentTask.id &&
-              !['ACCEPTED', 'SUPERSEDED', 'REMOVED'].includes(candidate.status),
-          )) {
-            entry.status = 'SUPERSEDED';
-            entry.reviewSupersessionState = 'SUPERSEDED';
-          }
-          for (const command of state.commands.filter(
-            (candidate) =>
-              candidate.taskId === currentTask.id && commandIsActiveIntegration(candidate),
-          )) {
-            const wasPending = command.status === 'PENDING';
-            command.status = 'CANCELLED';
-            command.completedAt = now;
-            if (wasPending) releaseAgent(state, command.agent, now);
-          }
-          currentTask.candidateSha = artifact.resultSha;
-          if (capturedCandidate === undefined) {
-            throw new Error('CAPTURE_INCOMPLETE: builder result lacks durable object capture');
-          }
-          currentTask.capturedCandidate = capturedCandidate;
-          if (reviewMaterialization === undefined) {
-            throw new Error('REVIEW_MATERIALIZATION_MISSING: candidate was not materialized');
-          }
-          currentTask.reviewMaterialization = reviewMaterialization;
-          currentTask.status = 'READY_FOR_REVIEW';
-          delete currentTask.blocker;
-          addEvent(state, now, 'BUILDER_RESULT_ACCEPTED', `${currentTask.id} ready for review`, {
-            taskId: currentTask.id,
-            agent: artifact.agent,
-          });
-        } else if (artifact.status === 'BLOCKED') {
-          currentTask.status = 'BLOCKED';
-          currentTask.blocker = artifact.blockers.join('; ');
-          addEvent(state, now, 'TASK_BLOCKED', currentTask.blocker, {
-            taskId: currentTask.id,
-            agent: artifact.agent,
-          });
-        } else {
-          currentTask.status = 'CHANGES_REQUIRED';
-          currentTask.blocker = artifact.blockers.join('; ');
-          currentTask.generation += 1;
-          const owner = agentById(state, currentTask.ownerAgent);
-          this.createCommand(
-            state,
-            currentTask,
-            owner,
-            'CORRECTION',
-            `CORRECT ${currentTask.id} after failed builder validation:\n${artifact.blockers.map((blocker) => `- ${blocker}`).join('\n')}\nSubmit a new result SHA.`,
-            now,
-          );
-        }
-      } else if (artifact.kind === 'REVIEW_RESULT') {
-        completeCommand(state, artifact.commandId, now);
-        releaseAgent(state, artifact.agent, now);
-        if (artifact.status === 'CHANGES_REQUIRED' || artifact.status === 'BLOCKED') {
-          if (!currentTask.negativeReviewShas.includes(artifact.reviewedSha)) {
-            currentTask.negativeReviewShas.push(artifact.reviewedSha);
-          }
-          invalidateIntegrationForReview(
-            state,
-            currentTask,
-            now,
-            `Review ${stored.id} (${artifact.status}) invalidated candidate ${artifact.reviewedSha}`,
-          );
-        }
-        if (artifact.status === 'PASS') {
-          currentTask.status = 'REVIEW_PASS';
-          delete currentTask.blocker;
-          addEvent(state, now, 'REVIEW_PASSED', `${currentTask.id} passed independent review`, {
-            taskId: currentTask.id,
-            agent: artifact.agent,
-          });
-        } else if (artifact.status === 'CHANGES_REQUIRED') {
-          currentTask.status = 'CHANGES_REQUIRED';
-          currentTask.blocker = artifact.findings.map((finding) => finding.summary).join('; ');
-          currentTask.generation += 1;
-          const owner = agentById(state, currentTask.ownerAgent);
-          const findings = artifact.findings
-            .map(
-              (finding) =>
-                `- [${finding.severity}] ${finding.summary}: ${finding.requiredCorrection}${finding.file === undefined ? '' : ` (${finding.file})`}`,
-            )
-            .join('\n');
-          this.createCommand(
-            state,
-            currentTask,
-            owner,
-            'CORRECTION',
-            `CORRECT ${currentTask.id} from reviewed SHA ${artifact.reviewedSha}:\n${findings}\nKeep the task contract and produce a new descendant SHA.`,
-            now,
-          );
-          addEvent(
-            state,
-            now,
-            'CORRECTION_ROUTED',
-            `${String(artifact.findings.length)} findings routed to ${owner.id}`,
-            {
-              taskId: currentTask.id,
-              agent: owner.id,
-            },
-          );
-        } else {
-          currentTask.status = 'BLOCKED';
-          currentTask.blocker =
-            artifact.findings.map((finding) => finding.summary).join('; ') || 'Reviewer blocked';
-          addEvent(state, now, 'REVIEW_BLOCKED', currentTask.blocker, {
-            taskId: currentTask.id,
-            agent: artifact.agent,
-          });
-        }
-      } else if (artifact.kind === 'INTEGRATION_RESULT') {
-        completeCommand(state, artifact.commandId, now);
-        releaseAgent(state, artifact.agent, now);
-        const entry = state.integrationQueue
-          .slice()
-          .reverse()
-          .find(
-            (candidate) =>
-              candidate.taskId === currentTask.id &&
-              candidate.sourceSha === artifact.sourceSha &&
-              candidate.status === 'INTEGRATING',
-          );
-        if (entry === undefined)
-          throw new Error(`integration result without queue entry: ${currentTask.id}`);
-        if (artifact.status === 'PASS') {
-          entry.resultSha = artifact.resultSha;
-          state.integratedSha = artifact.resultSha;
-          if (currentTask.validation === undefined || currentTask.validation.checks.length === 0) {
-            entry.status = 'ACCEPTED';
-            currentTask.status = 'ACCEPTED';
-            currentTask.acceptedSha = artifact.resultSha;
-            addEvent(
-              state,
-              now,
-              'TASK_ACCEPTED',
-              `${currentTask.id} accepted at ${artifact.resultSha}`,
-              {
-                taskId: currentTask.id,
-              },
-            );
-          } else {
-            entry.status = 'VALIDATING';
-            currentTask.status = 'VALIDATING';
-            const validator = agentById(state, currentTask.validation.agent);
-            this.createCommand(
-              state,
-              currentTask,
-              validator,
-              'VALIDATE',
-              validationPrompt(currentTask, artifact.resultSha),
-              now,
-            );
-            addEvent(
-              state,
-              now,
-              'VALIDATION_QUEUED',
-              `${currentTask.id} validating ${artifact.resultSha}`,
-              {
-                taskId: currentTask.id,
-              },
-            );
-          }
-        } else {
-          entry.status = 'QUEUED';
-          currentTask.status = 'BLOCKED';
-          currentTask.blocker = artifact.blockers.join('; ');
-          addEvent(state, now, 'INTEGRATION_BLOCKED', currentTask.blocker, {
-            taskId: currentTask.id,
-            agent: artifact.agent,
-          });
-        }
-      } else {
-        completeCommand(state, artifact.commandId, now);
-        releaseAgent(state, artifact.agent, now);
-        const entry = state.integrationQueue
-          .slice()
-          .reverse()
-          .find(
-            (candidate) =>
-              candidate.taskId === currentTask.id &&
-              candidate.resultSha === artifact.resultSha &&
-              candidate.status === 'VALIDATING',
-          );
-        if (entry === undefined)
-          throw new Error(`validation result without queue entry: ${currentTask.id}`);
-        if (artifact.status === 'PASS') {
-          entry.status = 'ACCEPTED';
-          currentTask.status = 'ACCEPTED';
-          currentTask.acceptedSha = artifact.resultSha;
-          addEvent(
-            state,
-            now,
-            'TASK_ACCEPTED',
-            `${currentTask.id} accepted with exact-SHA evidence`,
-            {
-              taskId: currentTask.id,
-              agent: artifact.agent,
-            },
-          );
-        } else {
-          currentTask.status = 'CHANGES_REQUIRED';
-          currentTask.blocker = artifact.blockers.join('; ');
-          currentTask.generation += 1;
-          const owner = agentById(state, currentTask.ownerAgent);
-          this.createCommand(
-            state,
-            currentTask,
-            owner,
-            'CORRECTION',
-            `CORRECT ${currentTask.id} after validation failed at ${artifact.resultSha}:\n${artifact.blockers.map((blocker) => `- ${blocker}`).join('\n')}\nProduce a new candidate SHA for independent re-review.`,
-            now,
-          );
-          addEvent(state, now, 'VALIDATION_FAILED', currentTask.blocker, {
-            taskId: currentTask.id,
-            agent: artifact.agent,
-          });
-        }
-      }
-      currentTask.updatedAt = now;
+      applyAcceptedArtifact(
+        state,
+        currentTask,
+        stored,
+        artifact,
+        capturedCandidate,
+        reviewMaterialization,
+        now,
+        issueCommand,
+      );
       return structuredClone(stored);
     });
   }

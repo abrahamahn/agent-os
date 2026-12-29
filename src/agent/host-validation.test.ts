@@ -548,6 +548,7 @@ describe('controller-authorized host validation', () => {
           'main/node_modules/.cache/eslint',
           'main/apps/portal/node_modules/.cache',
           'main/apps/portal/node_modules/.vite-temp',
+          'main/apps/portal/node_modules/.vitest-cache',
           'main/apps/portal/.turbo',
           'main/server/comms/.turbo',
         ]),

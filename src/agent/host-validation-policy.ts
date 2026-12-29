@@ -463,6 +463,7 @@ export function productValidationScratchPolicy(
     }
     mounts.add(canonicalScratchPath(path.posix.join(packageRoot, 'node_modules/.cache')));
     mounts.add(canonicalScratchPath(path.posix.join(packageRoot, 'node_modules/.vite-temp')));
+    mounts.add(canonicalScratchPath(path.posix.join(packageRoot, 'node_modules/.vitest-cache')));
     mounts.add(canonicalScratchPath(path.posix.join(packageRoot, '.turbo')));
   }
   return {

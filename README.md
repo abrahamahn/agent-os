@@ -9,7 +9,7 @@ exact-SHA integration, host validation, resource leases, evidence, and bounded p
 The orchestrator is project-agnostic. A target repository supplies a thin adapter and declarative
 profiles; Agent OS supplies the execution and safety machinery.
 
-> Agent OS is currently pre-release (`0.1.0`). Its command runner is integrated with Codex, while
+> Agent OS is currently pre-release (`0.1.1`). Its command runner is integrated with Codex, while
 > target repositories and validation commands may use any development stack.
 
 The [roadmap](ROADMAP.md) describes the next major step: a zero-copy hierarchy with one
@@ -37,7 +37,8 @@ Agent OS is implemented in strict TypeScript and directly understands common Typ
 - `tsc`, `tsx`, Vitest, ESLint, Vite, Turbo, and Playwright processes.
 - Repository-wide versus package/file-scoped TypeScript validation.
 - `package.json`, lockfiles, `tsconfig.json`, and `tsconfig.base.json` evidence.
-- pnpm workspace discovery and bounded `node_modules/.cache`, Vite, and Turbo scratch mounts.
+- pnpm workspace discovery and bounded `node_modules/.cache`, `node_modules/.vitest-cache`, Vite,
+  and Turbo scratch mounts.
 
 Repository-wide TypeScript checks receive broad/heavy scheduling. Focused package or file checks can
 use medium leases.
@@ -68,7 +69,7 @@ worktree and points it at target-owned JSON profiles.
 ## Requirements
 
 - Node.js `24.13` or newer (`<27`).
-- pnpm `10.26.2` through Corepack.
+- pnpm `12.31.0` through Corepack.
 - Git.
 - Codex on `PATH` for automated cycle execution, or `AGENT_OS_CODEX_EXECUTABLE` set to a compatible
   executable.
